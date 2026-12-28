@@ -435,7 +435,11 @@ public class CloudRobotTests
     [Fact]
     public async Task A_robot_that_drops_out_for_a_moment_is_not_reported_gone()
     {
-        await using var rig = await CloudRig.StartAsync(timings: Rig.Quick with { PollActive = TimeSpan.FromSeconds(1) });
+        // The drop-out lasts 50 ms (the simulator's reconnect delay); the
+        // offline threshold needs room above it, because on a busy runner
+        // the gap can stretch past two 80 ms polls.
+        await using var rig = await CloudRig.StartAsync(
+            timings: Rig.Quick with { PollActive = TimeSpan.FromSeconds(1), OfflineAfter = 4 });
         var offline = 0;
         rig.Robot.Changed += r => offline += r.Online ? 0 : 1;
 

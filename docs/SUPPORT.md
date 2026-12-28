@@ -99,8 +99,8 @@ on its own upload server (ports 8443 HTTPS and 19980 HTTP). The files land under
 `data/uploads/device-log/pack/000000/ali_dreame/...` (log packs). This is inferred from Dreame-local's
 recordings. The bridge decodes the uploaded frames (base64/zlib, a 27-byte header and a pixel grid) and draws
 them as a PNG, published retained on `dreame2mqtt/<id>/map` for a `camera` entity in Home Assistant. Room names
-come from the saved map's `seg_inf` and replace the `rooms:` setting once a map has arrived. The picture is the
-saved map (or the newest live frame); the robot's live position and path are not drawn yet.
+come from the saved map's `seg_inf` (configured `rooms:` names win over them), and the robot's live position,
+dock and cleaned path are drawn from the newest live frame. Live-verified on the Gen 2 since 0.4.0.
 
 That leaves three choices:
 

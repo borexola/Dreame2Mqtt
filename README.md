@@ -1,20 +1,19 @@
 # Dreame2Mqtt
 
-Controls Dreame robot vacuums over your own network and shows them in Home Assistant through MQTT. No cloud is
-involved while it runs, so the robot keeps working in Home Assistant with its internet access blocked.
-
-It runs as a Home Assistant app or as a Docker container, and is written in C# (.NET 10).
+Controls Dreame robot vacuums over your own network and shows them in Home Assistant through MQTT. **No cloud is
+involved while it runs**: the robot keeps working in Home Assistant with its internet access blocked. It runs as a
+Home Assistant app or as a Docker container, and is written in C# (.NET 10).
 
 There are two ways to a robot, and one bridge can use both:
 
 | The robot is paired with | Setting | How |
 |---|---|---|
-| **Xiaomi Home** (Mi Home) | `connection: local` | The bridge talks to the robot on the local network |
+| **Xiaomi Home** (Mi Home) | `connection: local` | The bridge talks to the robot on the local network, using its token |
 | **Dreamehome** | `connection: cloud` | The "cloud stand-in": the bridge takes the place of Dreame's cloud on your network, and the robot connects to it. No reset, and nothing on the robot is changed. Needs a DNS entry and a certificate you supply |
 
-> **Status: new and not yet proven on a real robot.** The protocol code is checked against an independent
-> implementation and the whole bridge is tested against a pretend robot, but at the time of writing nobody has run it
-> against real hardware. [docs/SUPPORT.md](docs/SUPPORT.md) says exactly what is and is not verified.
+> **Status: proven on real robots.** The owner's L10s Ultra Gen 2 has run on the cloud stand-in since 0.3.0
+> (112 properties, DND, CleanGenius, dock supplies, live maps), and the downstairs L10s Ultra was re-paired with
+> Dreamehome on 2026-12-28. [docs/SUPPORT.md](docs/SUPPORT.md) says exactly what is and is not verified.
 
 ## What works without the cloud
 
@@ -23,11 +22,12 @@ There are two ways to a robot, and one bridge can use both:
 | Start, pause, stop, return to dock, locate | Yes |
 | State, battery, error and warning, cleaning time and area | Yes, read every few seconds |
 | Suction level, water level, cleaning mode (sweep, mop, both) | Yes |
-| Clean chosen rooms, zones or spots | Yes. You type the room numbers and names once; the robot cannot list them locally |
+| Clean chosen rooms, zones or spots | Yes. Room names come from the saved map for cloud robots; for a local robot you type the room numbers and names once — the robot cannot list them locally |
 | Dock: wash and dry the mop pads, empty the dust bin, drain | Yes, on docks that have the feature |
 | Consumables (brushes, filter, mop pads, sensors, and more) with reset buttons | Yes |
 | Settings: do not disturb, volume, child lock, carpet handling, and more | Yes |
-| **Map, live position, room names, cleaning history** | **No**, with either connection. See [docs/SUPPORT.md](docs/SUPPORT.md#maps) |
+| **Map with live position and path** | **Yes, for cloud robots** — the bridge decodes the uploaded map frames and publishes a picture for a `camera` entity. A Xiaomi-paired (local) robot has no map: its map upload needs a root-only key. See [docs/SUPPORT.md](docs/SUPPORT.md#maps) |
+| **Cleaning history** | No. The robot uploads a record after each job and keeps none to ask for |
 | Schedules, voice packs, firmware updates | No. These are managed by the robot's app |
 
 An entity appears in Home Assistant only when the robot has the feature behind it: at start the bridge asks the robot
@@ -52,7 +52,7 @@ now paired this way too)
 - A **DNS entry** in your router that points the name of Dreame's broker, which looks like
   `10000.mt.<region>.iot.dreame.tech`, at the host the bridge runs on.
 - A **certificate signed by Dreame, with its key**. They are in the Dreamehome app's package; this project cannot ship
-  them.
+  them. The same certificate works for every robot.
 - To accept that the Dreamehome app shows the robot as offline meanwhile, and that firmware updates through it stop.
   Removing the DNS entry undoes all of it.
 
@@ -67,23 +67,24 @@ robot no command.
 ```yaml
 offline_only: true
 robots:
-  - host: 192.168.1.20
-    token: "your 32 character token"
+  - connection: cloud
+    device_id: 412345678
     name: Dreame
     rooms: "1=Kitchen, 2=Living room, 3=Hall"
 ```
 
+A robot paired with Xiaomi Home uses `host` and `token` instead of `connection` and `device_id`. One bridge can
+have both kinds at once.
+
 **Docker:**
 
 ```bash
-cp .env.example .env    # then fill in the robot's address, its token and the broker
+cp .env.example .env    # then fill in the robot's details and the broker
 docker compose up -d
 ```
 
 The robot then appears in Home Assistant as a device with a vacuum entity (`vacuum.dreame` for the name `Dreame`) and
 its sensors, switches and buttons. A read-only status page is on port 8757.
-
-To run a Xiaomi Home robot offline, use a local MQTT broker and follow [Blocking the robot's internet access](docs/SETUP.md#6-blocking-the-robots-internet-access).
 
 Full instructions: [docs/SETUP.md](docs/SETUP.md). Topics, commands and entities: [docs/MQTT.md](docs/MQTT.md).
 
