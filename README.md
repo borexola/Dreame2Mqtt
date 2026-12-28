@@ -33,19 +33,6 @@ There are two ways to a robot, and one bridge can use both:
 An entity appears in Home Assistant only when the robot has the feature behind it: at start the bridge asks the robot
 which properties it has. One list of entities therefore serves every model.
 
-## The map
-
-Example pictures drawn by the bridge from made-up maps, as Home Assistant shows them. The bridge draws them from
-the map frames the robot uploads, with the robot's position and the path it cleaned. Room names come from the saved
-map, unless you set your own. **Cloud robots only.**
-
-<img src="docs/images/map-gen2.png" width="720" alt="Example map: nine coloured rooms with their names, a cleaned path, the robot as a red dot and the dock as a blue dot">
-
-<img src="docs/images/map-downstairs.png" width="480" alt="Example map: three stacked rooms with their names, a cleaned path, the robot as a red dot and the dock as a blue dot">
-
-Coming in the next build: a `Map data` sensor, with the map as data for a card to draw, and a `Last clean` sensor,
-with the time the last run ended.
-
 ## What you need
 
 An MQTT broker that Home Assistant uses, such as the Mosquitto app, and:
