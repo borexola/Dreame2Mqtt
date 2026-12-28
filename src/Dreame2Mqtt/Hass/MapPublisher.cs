@@ -53,6 +53,23 @@ public sealed class MapPublisher
     private readonly Dictionary<uint, DreameMap.Frame> _pushedFrame = new();
     private readonly HashSet<uint> _renderLogged = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Dictionary<uint, IReadOnlyList<DreameMap.RoomShape>> _roomShapes = new();
+    private readonly Dictionary<uint, DateTimeOffset> _lastDataPublished = new();
+    private readonly Dictionary<uint, int> _dataCounter = new();
+    private readonly Dictionary<uint, DateTimeOffset> _runStarted = new();
+    private readonly Dictionary<uint, string> _lastDataJson = new();
+    private readonly Dictionary<uint, string> _lastDataState = new();
+    private readonly Dictionary<uint, string> _lastCleanJson = new();
+    private readonly Dictionary<uint, string> _lastCleanState = new();
+    private readonly Dictionary<uint, DateTimeOffset?> _lastCleanEnded = new();
+    private readonly Dictionary<uint, bool> _runActive = new();
+    private readonly Dictionary<uint, FinishedRun> _finishedRun = new();
+    private readonly Dictionary<uint, int> _dockVisits = new();
+    private readonly HashSet<uint> _lastCleanPending = new();
+    private readonly HashSet<uint> _lastCleanLoaded = new();
+
+    /// <summary>A finished run, kept in memory until published and stored in <c>data</c>.</summary>
+    private sealed record FinishedRun(DateTimeOffset Started, DateTimeOffset Ended, int MapId, string Path);
 
     public MapPublisher(IMqttLink mqtt, ILogger log, string prefix, string dataDir, IEnumerable<uint> cloudDeviceIds,
         int mapScale = 4, bool mapLabels = true,
@@ -109,6 +126,18 @@ public sealed class MapPublisher
     /// <summary>The map topic of a robot.</summary>
     public string MapTopic(uint deviceId) => string.Create(CultureInfo.InvariantCulture, $"{_prefix}/{deviceId}/map");
 
+    /// <summary>The map-data state topic of a robot (<c>"&lt;map_id&gt;:&lt;counter&gt;"</c>).</summary>
+    public string MapDataTopic(uint deviceId) => string.Create(CultureInfo.InvariantCulture, $"{_prefix}/{deviceId}/map_data");
+
+    /// <summary>The map-data attributes topic of a robot (the whole frame as JSON).</summary>
+    public string MapDataAttributesTopic(uint deviceId) => string.Create(CultureInfo.InvariantCulture, $"{_prefix}/{deviceId}/map_data_attributes");
+
+    /// <summary>The last-clean state topic of a robot (an ISO timestamp).</summary>
+    public string LastCleanTopic(uint deviceId) => string.Create(CultureInfo.InvariantCulture, $"{_prefix}/{deviceId}/last_clean");
+
+    /// <summary>The last-clean attributes topic of a robot (the finished run's frame and path).</summary>
+    public string LastCleanAttributesTopic(uint deviceId) => string.Create(CultureInfo.InvariantCulture, $"{_prefix}/{deviceId}/last_clean_attributes");
+
     /// <summary>Checks the uploads folder about every 15 seconds and publishes what changed.</summary>
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -137,7 +166,10 @@ public sealed class MapPublisher
         }
     }
 
-    /// <summary>Republishes every cached map picture: after a reconnect, when the broker may have lost the retained ones.</summary>
+    /// <summary>
+    /// Republishes every cached map picture and data payload: after a
+    /// reconnect, when the broker may have lost the retained ones.
+    /// </summary>
     public async Task AnnounceAsync(CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -146,6 +178,21 @@ public sealed class MapPublisher
             foreach (var (deviceId, png) in _lastPng)
             {
                 await _mqtt.PublishBytesAsync(MapTopic(deviceId), png, true, cancellationToken).ConfigureAwait(false);
+            }
+
+            foreach (var deviceId in _deviceIds)
+            {
+                if (_lastDataJson.TryGetValue(deviceId, out var json) && _lastDataState.TryGetValue(deviceId, out var state))
+                {
+                    await _mqtt.PublishAsync(MapDataAttributesTopic(deviceId), json, true, cancellationToken).ConfigureAwait(false);
+                    await _mqtt.PublishAsync(MapDataTopic(deviceId), state, true, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (_lastCleanJson.TryGetValue(deviceId, out var cleanJson) && _lastCleanState.TryGetValue(deviceId, out var cleanState))
+                {
+                    await _mqtt.PublishAsync(LastCleanAttributesTopic(deviceId), cleanJson, true, cancellationToken).ConfigureAwait(false);
+                    await _mqtt.PublishAsync(LastCleanTopic(deviceId), cleanState, true, cancellationToken).ConfigureAwait(false);
+                }
             }
         }
         finally
@@ -426,6 +473,9 @@ public sealed class MapPublisher
         if (frame is not null)
         {
             _lastSaved[deviceId] = frame;
+            // The room shapes (simplified outlines in the stable frame) are
+            // stable for this map, so they are computed once here.
+            _roomShapes[deviceId] = DreameMap.RoomShapes(frame);
             // The room palette (greedy colouring over the room adjacency)
             // is stable for this map, so it is computed once here.
             _palette[deviceId] = DreameMap.RoomPalette(frame);
@@ -529,14 +579,6 @@ public sealed class MapPublisher
             _lastFull[deviceId] = frame;
         }
 
-        // The robot pushes several frames per 15 s; the picture only needs
-        // one per 5 s. Every frame still updates the base above.
-        if (_lastPublished.TryGetValue(deviceId, out var published) && DateTimeOffset.UtcNow - published < TimeSpan.FromSeconds(5))
-        {
-            return;
-        }
-
-        _lastPublished[deviceId] = DateTimeOffset.UtcNow;
         _knownRooms.TryGetValue(deviceId, out var knownRooms);
         _lastSaved.TryGetValue(deviceId, out var roomLayer);
         // A paused robot sends no frames, so after a restart the first
@@ -607,6 +649,34 @@ public sealed class MapPublisher
             && (!_runMapId.TryGetValue(deviceId, out var kept) || kept == frame.MapId)
             ? accumulated
             : null;
+
+        // The map as data goes out from every frame batch, at most once
+        // every 2 s (the picture below is throttled to 5 s). A run is
+        // active while the robot is off the dock, and ends when it comes
+        // back to it with a track — the robot only uploads at the start
+        // and end of a run, so the track is the tell.
+        var runPathNow = pathOverride ?? frame.Path ?? "";
+        // Null when the dock or robot position is unknown: neither a start
+        // nor an end can be told from a frame that does not place the robot.
+        bool? robotOffDock = frame.Width > 0 && DreameMap.KnownCharger(frame.Robot.X, frame.Robot.Y)
+            && _lastCharger.TryGetValue(deviceId, out var dockHere) && dockHere.MapId == frame.MapId
+            ? Math.Abs(frame.Robot.X - dockHere.X) > frame.GridMm || Math.Abs(frame.Robot.Y - dockHere.Y) > frame.GridMm
+            : null;
+        NoteRun(deviceId, robotOffDock, !string.IsNullOrEmpty(runPathNow));
+        if (!_lastDataPublished.TryGetValue(deviceId, out var lastData) || DateTimeOffset.UtcNow - lastData >= TimeSpan.FromSeconds(2))
+        {
+            _lastDataPublished[deviceId] = DateTimeOffset.UtcNow;
+            await PublishDataAsync(deviceId, frame, pathOverride, runPathNow, cancellationToken).ConfigureAwait(false);
+        }
+
+        // The robot pushes several frames per 15 s; the picture only needs
+        // one per 5 s. Every frame still updates the base above.
+        if (_lastPublished.TryGetValue(deviceId, out var published) && DateTimeOffset.UtcNow - published < TimeSpan.FromSeconds(5))
+        {
+            return;
+        }
+
+        _lastPublished[deviceId] = DateTimeOffset.UtcNow;
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         _palette.TryGetValue(deviceId, out var palette);
         _configuredNames.TryGetValue(deviceId, out var configuredNames);
@@ -643,6 +713,267 @@ public sealed class MapPublisher
             _gate.Release();
         }
 
+    }
+
+    /// <summary>
+    /// Tracks one run from the frames: it starts when the robot leaves the
+    /// dock and ends when it comes back with a track, staying docked for a
+    /// while — a mop wash or recharge visit mid-clean is not the end. The
+    /// finished run is kept in memory (and stored in <c>data</c> like the
+    /// stored path) until it is published as the last clean. A frame that
+    /// places neither the dock nor the robot says nothing.
+    /// </summary>
+    private void NoteRun(uint deviceId, bool? robotOffDock, bool hasTrack)
+    {
+        if (robotOffDock is null)
+        {
+            return;
+        }
+
+        if (robotOffDock.Value)
+        {
+            _dockVisits[deviceId] = 0;
+            if (!_runActive.TryGetValue(deviceId, out var active) || !active)
+            {
+                _runActive[deviceId] = true;
+                _runStarted[deviceId] = DateTimeOffset.UtcNow;
+            }
+
+            return;
+        }
+
+        if (_runActive.TryGetValue(deviceId, out var wasActive) && wasActive && hasTrack)
+        {
+            // The robot is on the dock. A single docked frame may be a
+            // wash visit: count consecutive docked draws, and only end
+            // the run after several (about 15 s at the 5 s draw rate).
+            var visits = _dockVisits.TryGetValue(deviceId, out var counted) ? counted + 1 : 1;
+            _dockVisits[deviceId] = visits;
+            if (visits < 3)
+            {
+                return;
+            }
+
+            _runActive[deviceId] = false;
+            var ended = DateTimeOffset.UtcNow;
+            _lastCleanEnded[deviceId] = ended;
+            var finished = new FinishedRun(
+                _runStarted.TryGetValue(deviceId, out var started) ? started : ended,
+                ended,
+                _runMapId.TryGetValue(deviceId, out var mapId) ? mapId : 0,
+                _runPath.TryGetValue(deviceId, out var track) ? track : "");
+            _finishedRun[deviceId] = finished;
+            _lastCleanPending.Add(deviceId);
+            StoreLastClean(deviceId, finished);
+            _log.LogInformation("Map for {Did}: run ended (last clean stored)", deviceId);
+        }
+    }
+
+    /// <summary>
+    /// Publishes the map as data: the <c>Map data</c> sensor's attributes
+    /// and state, from the stable frame of the saved map, and the
+    /// <c>Last clean</c> sensor when a finished run has been stored and not
+    /// yet published. A robot without a saved map yet publishes nothing:
+    /// there is no stable frame to put the rooms in.
+    /// </summary>
+    private async Task PublishDataAsync(uint deviceId, DreameMap.Frame frame, string? pathOverride, string runPath,
+        CancellationToken cancellationToken)
+    {
+        if (!_lastSaved.TryGetValue(deviceId, out var saved) || !_roomShapes.TryGetValue(deviceId, out var shapes))
+        {
+            return;
+        }
+
+        var (originX, originY, w, h) = DreameMap.DataFrame(saved);
+        var grid = saved.GridMm;
+        _palette.TryGetValue(deviceId, out var palette);
+        var rooms = shapes.Select(shape => new MapData.Room(
+                shape.Id,
+                EffectiveName(deviceId, saved, shape.Id),
+                DreameMap.RoomColour(shape.Id, palette),
+                shape.AreaM2(grid),
+                shape.Path, shape.Lx, shape.Ly))
+            .OrderBy(room => room.Id)
+            .ToList();
+
+        // The dock: the remembered position for this map, else the frame's
+        // charger, else the saved map's. Same sentinel rules as the picture.
+        (double X, double Y)? dock = null;
+        if (_lastCharger.TryGetValue(deviceId, out var remembered) && remembered.MapId == frame.MapId
+            && DreameMap.KnownCharger(remembered.X, remembered.Y))
+        {
+            dock = DreameMap.MmToCell(remembered.X, remembered.Y, originX, originY, w, h, grid);
+        }
+        else if (DreameMap.KnownCharger(frame.Charger.X, frame.Charger.Y))
+        {
+            dock = DreameMap.MmToCell(frame.Charger.X, frame.Charger.Y, originX, originY, w, h, grid);
+        }
+        else if (DreameMap.KnownCharger(saved.Charger.X, saved.Charger.Y))
+        {
+            dock = DreameMap.MmToCell(saved.Charger.X, saved.Charger.Y, originX, originY, w, h, grid);
+        }
+
+        // The robot: only when the frame carries a position. A position-only
+        // frame moves it; a frame with no charger still has a robot.
+        (double X, double Y, double Angle)? robot = null;
+        if (frame.Width > 0 && DreameMap.KnownCharger(frame.Robot.X, frame.Robot.Y))
+        {
+            var (rx, ry) = DreameMap.MmToCell(frame.Robot.X, frame.Robot.Y, originX, originY, w, h, grid);
+            if (rx >= 0 && rx <= w && ry >= 0 && ry <= h)
+            {
+                robot = (rx, ry, DreameMap.HeadingToPicture(frame.Robot.Angle));
+            }
+        }
+
+        var run = _runActive.TryGetValue(deviceId, out var active) && active
+            ? new MapData.Run(true, _runStarted.TryGetValue(deviceId, out var started) ? started : DateTimeOffset.UtcNow, null)
+            : _lastCleanEnded.TryGetValue(deviceId, out var ended) && ended is not null
+                ? new MapData.Run(false, _runStarted.TryGetValue(deviceId, out var wasStarted) ? wasStarted : ended.Value, ended)
+                : null;
+
+        var json = MapData.BuildCurrent(new MapData.Current(
+            frame.MapId, grid, w, h, (originX, originY), rooms, dock, robot, runPath, run)).ToJsonString();
+        // Identical attributes (a parked robot, the saved map redrawn every
+        // 5 s) need no new state: keep the counter, as the PNG does with
+        // SequenceEqual.
+        if (_lastDataJson.TryGetValue(deviceId, out var cached) && cached == json)
+        {
+            await PublishLastCleanAsync(deviceId, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var counter = _dataCounter.TryGetValue(deviceId, out var previous) ? previous + 1 : 1;
+        _dataCounter[deviceId] = counter;
+        var state = string.Create(CultureInfo.InvariantCulture, $"{frame.MapId}:{counter}");
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // Cache first, like the PNG: AnnounceAsync resends it on
+            // reconnect if the broker was away when this frame was drawn.
+            _lastDataJson[deviceId] = json;
+            _lastDataState[deviceId] = state;
+            if (_mqtt.IsConnected)
+            {
+                await _mqtt.PublishAsync(MapDataAttributesTopic(deviceId), json, true, cancellationToken).ConfigureAwait(false);
+                await _mqtt.PublishAsync(MapDataTopic(deviceId), state, true, cancellationToken).ConfigureAwait(false);
+                _log.LogInformation("Map data for {Did} published ({MapId}:{Counter}, {Bytes} bytes)", deviceId, frame.MapId, counter, json.Length);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        await PublishLastCleanAsync(deviceId, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Publishes the <c>Last clean</c> sensor from the finished run in
+    /// memory, whenever one is pending (a run just ended, or the stored
+    /// one was loaded at startup). The pending flag clears only after a
+    /// successful publish, so a disconnected broker loses nothing.
+    /// </summary>
+    private async Task PublishLastCleanAsync(uint deviceId, CancellationToken cancellationToken)
+    {
+        if (!_lastSaved.TryGetValue(deviceId, out var saved))
+        {
+            return;
+        }
+
+        LoadLastClean(deviceId);
+        if (!_lastCleanPending.Contains(deviceId) || !_finishedRun.TryGetValue(deviceId, out var finished)
+            || string.IsNullOrEmpty(finished.Path))
+        {
+            return;
+        }
+
+        var (originX, originY, w, h) = DreameMap.DataFrame(saved);
+        var grid = saved.GridMm;
+        var (area, rooms) = DreameMap.PathCoverage(finished.Path, saved);
+        var clean = new MapData.LastClean(
+            saved.MapId, grid, w, h, (originX, originY), finished.Path,
+            finished.Started, finished.Ended,
+            Math.Max(0, (int)Math.Round((finished.Ended - finished.Started).TotalMinutes)), area, rooms);
+        var json = MapData.BuildLastClean(clean).ToJsonString();
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            _lastCleanJson[deviceId] = json;
+            _lastCleanState[deviceId] = finished.Ended.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+            if (_mqtt.IsConnected)
+            {
+                await _mqtt.PublishAsync(LastCleanAttributesTopic(deviceId), json, true, cancellationToken).ConfigureAwait(false);
+                await _mqtt.PublishAsync(LastCleanTopic(deviceId), _lastCleanState[deviceId], true, cancellationToken).ConfigureAwait(false);
+                _lastCleanPending.Remove(deviceId);
+                _log.LogInformation("Last clean for {Did} published ({Ended})", deviceId, _lastCleanState[deviceId]);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>The room name the card shows: the configured name wins over the map's.</summary>
+    private string EffectiveName(uint deviceId, DreameMap.Frame saved, int id)
+    {
+        if (_configuredNames.TryGetValue(deviceId, out var configured) && configured.TryGetValue(id, out var name))
+        {
+            return name;
+        }
+
+        return DreameMap.RoomNames(saved).TryGetValue(id, out var mapName) ? mapName : "Room " + id.ToString(CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Stores the finished run (start, end, map id, track) in <c>data</c>,
+    /// like the stored path, so the last clean survives a restart.
+    /// </summary>
+    private void StoreLastClean(uint deviceId, FinishedRun finished)
+    {
+        try
+        {
+            File.WriteAllText(Path.Combine(_uploadsRoot, "..", "map-lastclean-" + deviceId + ".txt"),
+                finished.Started.ToUnixTimeSeconds() + "\n" + finished.Ended.ToUnixTimeSeconds() + "\n"
+                + finished.MapId + "\n" + finished.Path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Storing the last clean is a nicety, not a requirement.
+        }
+    }
+
+    /// <summary>
+    /// Loads the stored finished run once, at startup, into memory.
+    /// </summary>
+    private void LoadLastClean(uint deviceId)
+    {
+        if (!_lastCleanLoaded.Add(deviceId))
+        {
+            return;
+        }
+
+        try
+        {
+            var stored = File.ReadAllText(Path.Combine(_uploadsRoot, "..", "map-lastclean-" + deviceId + ".txt"));
+            var parts = stored.Split('\n', 4);
+            if (parts.Length >= 4
+                && long.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var startedSeconds)
+                && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var endedSeconds)
+                && int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var mapId))
+            {
+                var finished = new FinishedRun(
+                    DateTimeOffset.FromUnixTimeSeconds(startedSeconds),
+                    DateTimeOffset.FromUnixTimeSeconds(endedSeconds), mapId, parts[3]);
+                _finishedRun[deviceId] = finished;
+                _lastCleanEnded[deviceId] = finished.Ended;
+                _lastCleanPending.Add(deviceId);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // No last clean stored yet.
+        }
     }
 
     private enum SourceKind { MapList, LiveFrame }

@@ -728,9 +728,11 @@ public class CloudRobotTests
         Assert.Equal("local", mqtt.LastJson("dreame2mqtt/498765432/attributes")["connection"]!.ToString());
         var one = mqtt.LastJson("homeassistant/device/dreame2mqtt_412345678/config")["components"]!.AsObject();
         var two = mqtt.LastJson("homeassistant/device/dreame2mqtt_498765432/config")["components"]!.AsObject();
-        // Same entities, except the cloud robot's map camera.
-        Assert.Equal(two.Select(c => c.Key), one.Where(c => c.Key != "map").Select(c => c.Key));
+        // Same entities, except the cloud robot's map camera and data sensors.
+        Assert.Equal(two.Select(c => c.Key), one.Where(c => c.Key is not ("map" or "map_data" or "last_clean")).Select(c => c.Key));
         Assert.Equal("camera", one["map"]!["platform"]!.ToString());
+        Assert.Equal("sensor", one["map_data"]!["platform"]!.ToString());
+        Assert.Equal("sensor", one["last_clean"]!["platform"]!.ToString());
 
         // Each command goes to its own robot.
         await bridge.HandleMessageAsync("dreame2mqtt/412345678/set/volume", "33", None);

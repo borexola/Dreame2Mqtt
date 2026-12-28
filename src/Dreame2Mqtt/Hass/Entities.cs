@@ -234,6 +234,25 @@ public static class Entities
                 o["icon"] = "mdi:map";
             }),
 
+            // The map as data, for a card that draws it in SVG: the rooms as
+            // shapes, the dock and robot in cell units, and the run's track.
+            // Published on its own topics by the map publisher (state
+            // "<map_id>:<counter>", attributes the whole frame); the Exists
+            // test is replaced per robot in BuildDiscovery, like "map".
+            new("map_data", "sensor", "Map data", _ => false, Configure: o =>
+            {
+                o["icon"] = "mdi:map-marker-path";
+            }),
+
+            // When the last completed run ended, with the finished run's
+            // path, times and area as attributes. Published on its own
+            // topics by the map publisher, retained and kept across restarts.
+            new("last_clean", "sensor", "Last clean", _ => false, Configure: o =>
+            {
+                o["device_class"] = "timestamp";
+                o["icon"] = "mdi:history";
+            }),
+
             new("cleangenius", "select", "CleanGenius",
                 s => s.Supports(DreameCatalog.AutoSwitchSettings)
                     && (s.Raw(DreameCatalog.AutoSwitchSettings) is null || s.SwitchSetting("SmartHost") is not null),

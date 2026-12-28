@@ -24,6 +24,10 @@ public sealed record RobotTopics(string Prefix, string DiscoveryPrefix, uint Dev
     public string CleanSegments => $"{Base}/clean_segments";
     public string Result => $"{Base}/result";
     public string Map => $"{Base}/map";
+    public string MapData => $"{Base}/map_data";
+    public string MapDataAttributes => $"{Base}/map_data_attributes";
+    public string LastClean => $"{Base}/last_clean";
+    public string LastCleanAttributes => $"{Base}/last_clean_attributes";
     public string Set(string key) => $"{Base}/set/{key}";
     public string Press(string key) => $"{Base}/press/{key}";
     public string Discovery => $"{DiscoveryPrefix}/device/{NodeId}/config";
@@ -288,7 +292,8 @@ public sealed class HassBridge
         }
 
         var components = new JsonObject { ["vacuum"] = vacuum };
-        foreach (var entity in Entities.All.Where(e => e.Key == "map" ? robot.MapAvailable : e.Exists(snapshot)))
+        foreach (var entity in Entities.All.Where(e => e.Key is "map" or "map_data" or "last_clean"
+            ? robot.MapAvailable : e.Exists(snapshot)))
         {
             var config = new JsonObject
             {
@@ -302,6 +307,16 @@ public sealed class HassBridge
             {
                 // The picture is published on its own topic, not in the state.
                 config["topic"] = topics.Map;
+                config["availability"] = new JsonArray(
+                    new JsonObject { ["topic"] = BridgeStatusTopic },
+                    new JsonObject { ["topic"] = topics.Availability });
+            }
+            else if (entity.Key is "map_data" or "last_clean")
+            {
+                // Published on their own topics by the map publisher, not in
+                // the state: the attributes carry the whole map as data.
+                config["state_topic"] = entity.Key == "map_data" ? topics.MapData : topics.LastClean;
+                config["json_attributes_topic"] = entity.Key == "map_data" ? topics.MapDataAttributes : topics.LastCleanAttributes;
                 config["availability"] = new JsonArray(
                     new JsonObject { ["topic"] = BridgeStatusTopic },
                     new JsonObject { ["topic"] = topics.Availability });

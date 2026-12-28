@@ -8,6 +8,16 @@ frames, and discovery for both. No cloud calls at run time; cloud robots use a
 Dreame-signed certificate supplied by the owner. (The 0.4.x numbers were local
 development builds; release numbering starts here.)
 
+## 0.4.31
+
+- Map as data, for a card that draws it in SVG: a `Map data` sensor per cloud robot
+  (state `"<map_id>:<counter>"`, attributes the whole stable frame — saved-map bounds
+  plus a two-cell margin — with rooms as simplified SVG paths, dock and robot in cell
+  units, the run's track and the run state; under 14 KB, at most every 2 s) and a
+  `Last clean` timestamp sensor (when the last completed run ended, with the finished
+  run's path, times and area; persisted across app restarts). Configured room names
+  win over the map's in the data too. The camera entity is unchanged.
+
 ## 0.4.30
 
 - Vacuum state from the whole picture, not 2.1 alone: a robot charging or charged on the dock

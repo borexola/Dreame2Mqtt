@@ -215,6 +215,14 @@ public static class DreameMap
         return px >= 0 && px < frame.Width && py >= 0 && py < frame.Height ? (px * scale, py * scale) : null;
     }
 
+    /// <summary>
+    /// A header heading (degrees, counter-clockwise from +x in the robot's
+    /// millimetre frame, where +y is up) to the picture convention: 0 facing
+    /// +x / right in the picture, clockwise positive, y growing downward.
+    /// </summary>
+    public static double HeadingToPicture(int angle) =>
+        Math.Round((360 - ((angle % 360) + 360) % 360) % 360.0, 1);
+
     /// <summary>Decodes a frame from its uploaded text, or null when it is not a usable map.</summary>
     public static Frame? Decode(string text) => TryDecode(text, out var frame, out _) ? frame : null;
 
@@ -662,7 +670,6 @@ public static class DreameMap
         var (w, h) = (crop.Width, crop.Height);
         // Region per cell, top-down: room id, FloorRegion for plain floor, 0 for
         // walls and the outside.
-        const int FloorRegion = int.MaxValue;
         var grid = new int[w * h];
         for (var row = 0; row < h; row++)
         {
@@ -673,6 +680,47 @@ public static class DreameMap
             }
         }
 
+        grid = ShapeRegions(grid, w, h);
+
+        // 3.–5. Trace, simplify, fill, tint the holes, stroke.
+        var outline = new Canvas.Mask(canvas);
+        foreach (var (region, (outer, holes)) in TraceRegions(grid, w, h))
+        {
+            if (outer.Count == 0)
+            {
+                continue;
+            }
+
+            var colour = region == FloorRegion ? FloorFill : RoomFill(region, palette);
+            FillPolygons(canvas, outer, scale, (colour.R, colour.G, colour.B), onlyOverPainted: false);
+            FillPolygons(canvas, holes, scale, ((byte)(colour.R * 0.78), (byte)(colour.G * 0.78), (byte)(colour.B * 0.78)),
+                onlyOverPainted: true);
+            var radius = Math.Max(0.6, scale * 0.22);
+            foreach (var loop in outer)
+            {
+                for (var i = 0; i < loop.Count; i++)
+                {
+                    var (a, b) = (loop[i], loop[(i + 1) % loop.Count]);
+                    outline.Capsule(a.X * scale, a.Y * scale, b.X * scale, b.Y * scale, radius);
+                }
+            }
+        }
+
+        outline.Paint(Edge, 0.9);
+    }
+
+    /// <summary>Region for plain floor in a shape grid (room ids are positive, walls and outside are 0).</summary>
+    private const int FloorRegion = int.MaxValue;
+
+    /// <summary>
+    /// Cleans a top-down region grid (room id, <see cref="FloorRegion"/>, or 0) for
+    /// shape tracing: a 3x3 mode filter (twice) removes specks and thin spurs,
+    /// then a closing (grow then shrink by 3 cells, 15 cm) per room fills the
+    /// bites furniture along a wall takes out of it, taking only cells that
+    /// are no room. Shared by the PNG shapes and the map-data room shapes.
+    /// </summary>
+    private static int[] ShapeRegions(int[] grid, int w, int h)
+    {
         // 1. Mode filter: a cell takes the most common region of its 3x3
         // neighbourhood when that region clearly dominates it.
         var counts = new Dictionary<int, int>();
@@ -750,9 +798,19 @@ public static class DreameMap
             }
         }
 
-        // 3.–5. Trace, simplify, fill, tint the holes, stroke.
-        var outline = new Canvas.Mask(canvas);
-        foreach (var region in regions)
+        return grid;
+    }
+
+    /// <summary>
+    /// Traces and simplifies every region's outlines on the cell corners
+    /// (top-down, like the grid), in region-id order: the outer outlines and
+    /// the holes, Douglas–Peucker 1.2 / 0.8 cells with axis snapping.
+    /// </summary>
+    private static SortedDictionary<int, (List<List<(double X, double Y)>> Outer, List<List<(double X, double Y)>> Holes)>
+        TraceRegions(int[] grid, int w, int h)
+    {
+        var traced = new SortedDictionary<int, (List<List<(double X, double Y)>>, List<List<(double X, double Y)>> )>();
+        foreach (var region in grid.Where(region => region != 0).Distinct().OrderBy(region => region))
         {
             var loops = TraceLoops(grid, w, h, region);
             if (loops.Count == 0)
@@ -775,22 +833,10 @@ public static class DreameMap
                 }
             }
 
-            var colour = region == FloorRegion ? FloorFill : RoomFill(region, palette);
-            FillPolygons(canvas, outer, scale, (colour.R, colour.G, colour.B), onlyOverPainted: false);
-            FillPolygons(canvas, holes, scale, ((byte)(colour.R * 0.78), (byte)(colour.G * 0.78), (byte)(colour.B * 0.78)),
-                onlyOverPainted: true);
-            var radius = Math.Max(0.6, scale * 0.22);
-            foreach (var loop in outer)
-            {
-                for (var i = 0; i < loop.Count; i++)
-                {
-                    var (a, b) = (loop[i], loop[(i + 1) % loop.Count]);
-                    outline.Capsule(a.X * scale, a.Y * scale, b.X * scale, b.Y * scale, radius);
-                }
-            }
+            traced[region] = (outer, holes);
         }
 
-        outline.Paint(Edge, 0.9);
+        return traced;
     }
 
     /// <summary>A square dilation of a mask by <paramref name="r"/> cells (separable: rows, then columns).</summary>
@@ -1199,11 +1245,20 @@ public static class DreameMap
     /// </summary>
     private static (byte R, byte G, byte B, byte A) RoomFill(int id, IReadOnlyDictionary<int, (byte, byte, byte)>? palette = null)
     {
-        var (r, g, b) = palette is not null && palette.TryGetValue(id, out var colour)
-            ? colour
-            : RoomColours[(id - 1) % RoomColours.Length];
+        var (r, g, b) = RoomColour(id, palette);
         return (r, g, b, 255);
     }
+
+    /// <summary>
+    /// The room's colour as RGB: the palette's colour when one is supplied
+    /// and lists the room, else the fixed palette by id. A room that
+    /// touches no other room gets no palette entry, so it falls back to
+    /// the fixed palette — the same colour the picture draws.
+    /// </summary>
+    public static (byte R, byte G, byte B) RoomColour(int id, IReadOnlyDictionary<int, (byte, byte, byte)>? palette = null) =>
+        palette is not null && palette.TryGetValue(id, out var colour)
+            ? colour
+            : RoomColours[(id - 1) % RoomColours.Length];
 
     /// <summary>
     /// A room-id → colour palette for a saved map, by greedy colouring
@@ -1274,6 +1329,309 @@ public static class DreameMap
         }
 
         return palette;
+    }
+
+    /// <summary>
+    /// The stable frame for the map-data sensors: the saved map's bounds
+    /// grown by <paramref name="margin"/> cells on every side, in the saved
+    /// map's own origin and grid. Live frames come and go; this frame does
+    /// not move, so a card drawn from it never rescales.
+    /// </summary>
+    public static (int OriginX, int OriginY, int W, int H) DataFrame(Frame savedMap, int margin = 2) =>
+        (savedMap.Origin.X - margin * savedMap.GridMm, savedMap.Origin.Y - margin * savedMap.GridMm,
+            savedMap.Width + 2 * margin, savedMap.Height + 2 * margin);
+
+    /// <summary>
+    /// A millimetre position to a cell of the stable frame (top-down: row 0
+    /// at the frame's top edge, which is the saved map's top row plus the
+    /// margin). The frame's top edge sits at origin.Y + H * grid in
+    /// millimetres, so a cell is the fractional position from that edge,
+    /// rounded to 0.1. A point outside the frame still maps; callers decide
+    /// whether it belongs.
+    /// </summary>
+    public static (double X, double Y) MmToCell(double xMm, double yMm, int originX, int originY, int w, int h, int gridMm)
+    {
+        var topMm = originY + h * gridMm;
+        return (Math.Round((xMm - originX) / (double)gridMm, 1),
+            Math.Round((topMm - yMm) / (double)gridMm, 1));
+    }
+
+    /// <summary>
+    /// A stable-frame cell to millimetres: the cell's centre. The inverse of
+    /// <see cref="MmToCell"/> for whole cells, up to the 0.1 rounding.
+    /// </summary>
+    public static (double X, double Y) CellToMm(double xCell, double yCell, int originX, int originY, int w, int h, int gridMm)
+    {
+        var topMm = originY + h * gridMm;
+        return (originX + (xCell + 0.5) * gridMm, topMm - (yCell + 0.5) * gridMm);
+    }
+
+    /// <summary>
+    /// The rooms of a saved map as SVG paths in stable-frame cell units,
+    /// top-down (y grows downward, like the PNG): the simplified shape
+    /// outlines from <see cref="TraceRegions"/>, outer outlines and furniture
+    /// holes, so a card fills them with <c>fill-rule="evenodd"</c> and gets
+    /// the darker furniture patches from the holes. Each entry carries the
+    /// room's cell count, its area, and a label point: the cell farthest from
+    /// the room's border (the deepest cell, so an L-shaped room's label sits
+    /// inside it). Coordinates are rounded to 0.1.
+    /// </summary>
+    public static IReadOnlyList<RoomShape> RoomShapes(Frame savedMap)
+    {
+        var (originX, originY, w, h) = DataFrame(savedMap);
+        var gridMm = savedMap.GridMm;
+        var live = IsLive(savedMap);
+        var counts = new Dictionary<int, int>();
+        var grid = new int[w * h];
+        for (var row = 0; row < h; row++)
+        {
+            // Top-down row: the saved map's row from the top is the frame row
+            // minus the margin; rows outside the saved map stay 0.
+            var mapRow = savedMap.Height - 1 - (row - 2);
+            for (var col = 0; col < w; col++)
+            {
+                var mapCol = col - 2;
+                if (mapRow < 0 || mapRow >= savedMap.Height || mapCol < 0 || mapCol >= savedMap.Width)
+                {
+                    continue;
+                }
+
+                if (Classify(savedMap.Pixels[mapRow * savedMap.Width + mapCol], live) is { } kind
+                    && kind.StartsWith("room:", StringComparison.Ordinal)
+                    && int.TryParse(kind.AsSpan(5), System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out var id))
+                {
+                    grid[row * w + col] = id;
+                    counts[id] = counts.GetValueOrDefault(id) + 1;
+                }
+            }
+        }
+
+        var cleaned = ShapeRegions(grid, w, h);
+        var shapes = new List<RoomShape>();
+        foreach (var (region, (outer, holes)) in TraceRegions(cleaned, w, h))
+        {
+            if (region == FloorRegion || outer.Count == 0)
+            {
+                continue;
+            }
+
+            var path = new StringBuilder();
+            foreach (var loop in outer.Concat(holes))
+            {
+                path.Append("M");
+                foreach (var (x, y) in loop)
+                {
+                    path.Append(' ')
+                        .Append(Math.Round(x, 1).ToString(System.Globalization.CultureInfo.InvariantCulture))
+                        .Append(' ')
+                        .Append(Math.Round(y, 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+
+                path.Append("Z");
+            }
+
+            var (lx, ly) = DeepestCell(cleaned, w, h, region);
+            shapes.Add(new RoomShape(region, counts.GetValueOrDefault(region), lx, ly, path.ToString()));
+        }
+
+        return shapes.OrderBy(shape => shape.Id).ToList();
+    }
+
+    /// <summary>
+    /// The cell of a region farthest from its border (chamfer distance, the
+    /// same measure the PNG labels use), as a cell-unit point in the grid's
+    /// own top-down coordinates.
+    /// </summary>
+    private static (double X, double Y) DeepestCell(int[] grid, int w, int h, int region)
+    {
+        var distance = new int[w * h];
+        for (var row = 0; row < h; row++)
+        {
+            for (var col = 0; col < w; col++)
+            {
+                if (grid[row * w + col] != region)
+                {
+                    continue;
+                }
+
+                var d = int.MaxValue / 2;
+                d = Math.Min(d, col == 0 || grid[row * w + col - 1] != region ? 1 : distance[row * w + col - 1] + 1);
+                d = Math.Min(d, row == 0 || grid[(row - 1) * w + col] != region ? 1 : distance[(row - 1) * w + col] + 1);
+                distance[row * w + col] = d;
+            }
+        }
+
+        for (var row = h - 1; row >= 0; row--)
+        {
+            for (var col = w - 1; col >= 0; col--)
+            {
+                if (grid[row * w + col] != region)
+                {
+                    continue;
+                }
+
+                var d = distance[row * w + col];
+                d = Math.Min(d, col == w - 1 || grid[row * w + col + 1] != region ? 1 : distance[row * w + col + 1] + 1);
+                d = Math.Min(d, row == h - 1 || grid[(row + 1) * w + col] != region ? 1 : distance[(row + 1) * w + col] + 1);
+                distance[row * w + col] = d;
+            }
+        }
+
+        var best = (0, 0, -1);
+        for (var row = 0; row < h; row++)
+        {
+            for (var col = 0; col < w; col++)
+            {
+                if (grid[row * w + col] == region && distance[row * w + col] > best.Item3)
+                {
+                    best = (col, row, distance[row * w + col]);
+                }
+            }
+        }
+
+        return (best.Item1 + 0.5, best.Item2 + 0.5);
+    }
+
+    /// <summary>
+    /// A cleaned path as an SVG path in stable-frame cell units: one segment
+    /// per pen-up start, <c>M</c> to the first point then <c>L</c> to each
+    /// next, simplified with Douglas–Peucker at <paramref name="epsilon"/>
+    /// cells. A segment is a new <c>M</c> where the robot jumped or the
+    /// track was a mop-wash trip (a pen-up token), and where a point falls
+    /// outside the frame. The cleaned path's tokens are <c>M</c>/<c>S</c>/
+    /// <c>W</c> (absolute, pen up), <c>L</c> (relative) and <c>l</c>
+    /// (absolute, pen down), in millimetres.
+    /// </summary>
+    public static string PathToSvg(string? path, int originX, int originY, int w, int h, int gridMm, double epsilon = 0.3)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return "";
+        }
+
+        var segments = new List<List<(double X, double Y)>>();
+        var current = new List<(double X, double Y)>();
+        var (px, py) = (0, 0);
+        foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(
+            path, @"([MWSLl])(-?\d+),(-?\d+)"))
+        {
+            var op = match.Groups[1].Value;
+            var a = int.Parse(match.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture);
+            var b = int.Parse(match.Groups[3].Value, System.Globalization.CultureInfo.InvariantCulture);
+            (px, py) = op == "L" ? (px + a, py + b) : (a, b);
+            if (op is "M" or "S" or "W")
+            {
+                if (current.Count > 0)
+                {
+                    segments.Add(current);
+                }
+
+                current = [];
+            }
+
+            var (cx, cy) = MmToCell(px, py, originX, originY, w, h, gridMm);
+            if (cx < 0 || cx > w || cy < 0 || cy > h)
+            {
+                if (current.Count > 0)
+                {
+                    segments.Add(current);
+                    current = [];
+                }
+
+                continue;
+            }
+
+            current.Add((cx, cy));
+        }
+
+        if (current.Count > 0)
+        {
+            segments.Add(current);
+        }
+
+        var builder = new StringBuilder();
+        foreach (var segment in segments)
+        {
+            var points = segment.Count > 2 ? DouglasPeucker(segment, epsilon) : segment;
+            if (points.Count == 0)
+            {
+                continue;
+            }
+
+            if (builder.Length > 0)
+            {
+                builder.Append(' ');
+            }
+
+            builder.Append('M');
+            foreach (var (x, y) in points)
+            {
+                builder.Append(' ')
+                    .Append(x.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture))
+                    .Append(' ')
+                    .Append(y.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture));
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// The area a cleaned path covers and the rooms it passes through, in
+    /// the saved map's own cells: the distinct cells the path visits, their
+    /// area, and the room ids among them. Cells outside the saved map count
+    /// toward the area but belong to no room.
+    /// </summary>
+    public static (double AreaM2, IReadOnlyList<int> Rooms) PathCoverage(string? path, Frame savedMap)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return (0, []);
+        }
+
+        var cells = new HashSet<(int X, int Y)>();
+        var (px, py) = (0, 0);
+        foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(
+            path, @"([MWSLl])(-?\d+),(-?\d+)"))
+        {
+            var op = match.Groups[1].Value;
+            var a = int.Parse(match.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture);
+            var b = int.Parse(match.Groups[3].Value, System.Globalization.CultureInfo.InvariantCulture);
+            (px, py) = op == "L" ? (px + a, py + b) : (a, b);
+            var col = (px - savedMap.Origin.X) / savedMap.GridMm;
+            var row = (py - savedMap.Origin.Y) / savedMap.GridMm;
+            if (col >= 0 && col < savedMap.Width && row >= 0 && row < savedMap.Height)
+            {
+                cells.Add((col, row));
+            }
+        }
+
+        var live = IsLive(savedMap);
+        var rooms = new SortedSet<int>();
+        foreach (var (col, row) in cells)
+        {
+            if (Classify(savedMap.Pixels[row * savedMap.Width + col], live) is { } kind
+                && kind.StartsWith("room:", StringComparison.Ordinal)
+                && int.TryParse(kind.AsSpan(5), System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out var id))
+            {
+                rooms.Add(id);
+            }
+        }
+
+        var area = Math.Round(cells.Count * (savedMap.GridMm / 1000.0) * (savedMap.GridMm / 1000.0), 2);
+        return (area, [.. rooms]);
+    }
+
+    /// <summary>
+    /// One room's shape in the stable frame: its id, cell count, label point
+    /// (deepest cell), and SVG path of the simplified outline plus holes.
+    /// </summary>
+    public sealed record RoomShape(int Id, int Cells, double Lx, double Ly, string Path)
+    {
+        /// <summary>The room's area in square metres, at <paramref name="gridMm"/> per cell.</summary>
+        public double AreaM2(int gridMm) => Math.Round(Cells * (gridMm / 1000.0) * (gridMm / 1000.0), 2);
     }
 
     /// <summary><paramref name="high"/> weighted <paramref name="t"/> against <paramref name="low"/>, alpha-correct.</summary>

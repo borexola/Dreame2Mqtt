@@ -1,5 +1,5 @@
 name: Dreame2Mqtt
-version: "0.0.1"
+version: "0.4.31"
 slug: dreame2mqtt
 description: Control Dreame robot vacuums from Home Assistant on your own network, without the cloud
 url: https://github.com/borexola/Dreame2Mqtt

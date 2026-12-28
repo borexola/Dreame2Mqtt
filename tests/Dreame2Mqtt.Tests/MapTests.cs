@@ -103,7 +103,8 @@ public class MapTests
 
     /// <summary>Builds a frame: a header, a pixel grid, and an info block.</summary>
     private static string Blob(int mapId, int width, int height, byte[] pixels, JsonObject? info = null,
-        char type = 'I', int originX = 0, int originY = 0, int robotX = 0, int robotY = 0, int frameId = 0)
+        char type = 'I', int originX = 0, int originY = 0, int robotX = 0, int robotY = 0, int frameId = 0,
+        int chargerX = 0, int chargerY = 0)
     {
         var raw = new byte[27 + pixels.Length + (info is null ? 0 : 0)];
         BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(0, 2), (ushort)mapId);
@@ -111,6 +112,8 @@ public class MapTests
         raw[4] = (byte)type;
         BinaryPrimitives.WriteInt16LittleEndian(raw.AsSpan(5, 2), (short)robotX);
         BinaryPrimitives.WriteInt16LittleEndian(raw.AsSpan(7, 2), (short)robotY);
+        BinaryPrimitives.WriteInt16LittleEndian(raw.AsSpan(11, 2), (short)chargerX);
+        BinaryPrimitives.WriteInt16LittleEndian(raw.AsSpan(13, 2), (short)chargerY);
         BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(17, 2), 50); // grid, mm
         BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(19, 2), (ushort)width);
         BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(21, 2), (ushort)height);
@@ -1214,6 +1217,414 @@ public class MapTests
             await run;
 
             Assert.True(mqtt.Bytes.Any(b => b.Topic == "dreame2mqtt/987654321/map"));
+        }
+        finally
+        {
+            Directory.Delete(dataDir, true);
+        }
+    }
+
+    // ---- Map data (the stable frame, the transform, the size cap) --------
+
+    [Fact]
+    public void DataFrame_is_the_saved_map_grown_by_two_cells()
+    {
+        // 4x2 saved map at origin (-100, 50), grid 50 mm.
+        var saved = DreameMap.Decode(Blob(5, 4, 2, [1, 1, 1, 1, 1, 1, 1, 1], originX: -100, originY: 50))!;
+        var (originX, originY, w, h) = DreameMap.DataFrame(saved);
+        Assert.Equal(-200, originX);
+        Assert.Equal(-50, originY);
+        Assert.Equal(8, w);
+        Assert.Equal(6, h);
+    }
+
+    [Theory]
+    [InlineData(-200, 250, 0.0, 0.0)]   // the frame's top-left corner
+    [InlineData(-150, 250, 1.0, 0.0)]   // one cell right of the top-left corner
+    [InlineData(-200, 200, 0.0, 1.0)]   // one cell below the top-left corner
+    [InlineData(0, 100, 4.0, 3.0)]      // the middle of the frame
+    [InlineData(200, -50, 8.0, 6.0)]    // the frame's bottom-right corner
+    public void MmToCell_maps_mm_to_frame_cells_top_down(int xMm, int yMm, double cellX, double cellY)
+    {
+        // Frame: origin (-200, -50), 8x6 cells, grid 50 mm. Top edge at
+        // -50 + 6 * 50 = 250 mm.
+        var (cx, cy) = DreameMap.MmToCell(xMm, yMm, -200, -50, 8, 6, 50);
+        Assert.Equal(cellX, cx);
+        Assert.Equal(cellY, cy);
+    }
+
+    [Fact]
+    public void MmToCell_agrees_with_ToPixel_at_scale_1()
+    {
+        // A mm point maps to the same cell in the PNG at scale 1 as in the
+        // data frame: the frame's margin only shifts both by 2 cells.
+        // Frame: 4x2 cells at origin (-100, 50), grid 50 mm. The point
+        // (50, 100) is cell (3, 1) from the bottom in the frame, i.e.
+        // PNG pixel (3, 1); in the data frame (8x6 at (-200, -50)) it is
+        // cell (5, 3) — two cells further right and down, for the margin.
+        var frame = DreameMap.Decode(Blob(5, 4, 2, [1, 1, 1, 1, 1, 1, 1, 1], originX: -100, originY: 50, robotX: 50, robotY: 100))!;
+        var (originX, originY, w, h) = DreameMap.DataFrame(frame);
+        var pixel = DreameMap.ToPixel(frame, 50, 100, 1);
+        var (cx, cy) = DreameMap.MmToCell(50, 100, originX, originY, w, h, frame.GridMm);
+        Assert.Equal((3, 1), pixel);
+        Assert.Equal(5.0, cx);
+        Assert.Equal(3.0, cy);
+    }
+
+    [Fact]
+    public void CellToMm_is_the_inverse_of_MmToCell_for_whole_cells()
+    {
+        var (xMm, yMm) = DreameMap.CellToMm(3, 1, -200, -50, 8, 6, 50);
+        var (cx, cy) = DreameMap.MmToCell(xMm, yMm, -200, -50, 8, 6, 50);
+        Assert.Equal(3.5, cx);
+        Assert.Equal(1.5, cy);
+    }
+
+    [Theory]
+    [InlineData(0, 0.0)]    // facing +x in the robot frame: right in the picture
+    [InlineData(90, 270.0)] // facing +y (up in the robot frame): up in the picture
+    [InlineData(180, 180.0)]
+    [InlineData(270, 90.0)] // facing -y (down in the robot frame): down in the picture
+    [InlineData(-90, 90.0)]
+    public void HeadingToPicture_flips_the_y_axis(int angle, double picture)
+    {
+        Assert.Equal(picture, DreameMap.HeadingToPicture(angle));
+    }
+
+    [Fact]
+    public void PathToSvg_converts_relative_and_absolute_tokens()
+    {
+        // Frame: origin (-200, -50), 8x6 cells, grid 50 mm. M moves the pen
+        // up; L is relative; l is absolute with the pen down.
+        var svg = DreameMap.PathToSvg("M0,100L50,-50l150,100", -200, -50, 8, 6, 50);
+        Assert.Equal("M 4.0 3.0 5.0 4.0 7.0 3.0", svg);
+    }
+
+    [Fact]
+    public void PathToSvg_starts_a_new_segment_on_a_pen_up_token()
+    {
+        var svg = DreameMap.PathToSvg("M0,100L50,0S100,100", -200, -50, 8, 6, 50);
+        Assert.Equal("M 4.0 3.0 5.0 3.0 M 6.0 3.0", svg);
+    }
+
+    [Fact]
+    public void PathToSvg_drops_points_outside_the_frame()
+    {
+        var svg = DreameMap.PathToSvg("M0,100L400,0", -200, -50, 8, 6, 50);
+        Assert.Equal("M 4.0 3.0", svg);
+    }
+
+    [Fact]
+    public void RoomShapes_reports_a_room_shape_and_a_label_point_inside_it()
+    {
+        // 4x2 saved map, all room 1 (pixel value 1), origin (0, 0).
+        var saved = DreameMap.Decode(Blob(5, 4, 2, [1, 1, 1, 1, 1, 1, 1, 1]))!;
+        var shapes = DreameMap.RoomShapes(saved);
+        Assert.Single(shapes);
+        Assert.Equal(1, shapes[0].Id);
+        Assert.Equal(8, shapes[0].Cells);
+        Assert.StartsWith("M", shapes[0].Path);
+        Assert.Contains("Z", shapes[0].Path);
+        // The deepest cell of a 4x2 room sits inside it, in frame cells.
+        Assert.InRange(shapes[0].Lx, 2.0, 5.0);
+        Assert.InRange(shapes[0].Ly, 2.0, 3.0);
+    }
+
+    [Fact]
+    public void BuildCurrent_fits_under_the_size_cap()
+    {
+        // A long zig-zag track inside the frame: the cap must force a
+        // coarser simplification. Frame 40x30 cells at (-1000, -750),
+        // grid 50 mm: the track stays inside by bouncing between x = 0
+        // and x = 1950 mm.
+        var path = new StringBuilder("M0,0");
+        for (var i = 0; i < 3000; i++)
+        {
+            path.Append(i % 2 == 0 ? "L50,50" : "L50,-50");
+        }
+
+        var json = MapData.BuildCurrent(new MapData.Current(
+            5, 50, 40, 30, (-1000, -750), [], (1.0, 1.0), (2.0, 2.0, 90.0), path.ToString(),
+            new MapData.Run(true, DateTimeOffset.UnixEpoch, null)));
+        var bytes = Encoding.UTF8.GetByteCount(json.ToJsonString());
+        Assert.True(bytes <= MapData.MaxBytes, $"expected <= {MapData.MaxBytes} bytes, got {bytes}");
+        Assert.NotEqual("", json["path"]!.GetValue<string>());
+        Assert.Equal(5, json["map_id"]!.GetValue<int>());
+        Assert.Equal(50, json["grid"]!.GetValue<int>());
+        Assert.Equal(40, json["w"]!.GetValue<int>());
+        Assert.Equal(30, json["h"]!.GetValue<int>());
+        Assert.Equal("[-1000,-750]", json["origin_mm"]!.ToJsonString());
+        Assert.Equal("1", ((JsonArray)json["dock"]!)[0]!.ToJsonString());
+        Assert.Equal("90", ((JsonArray)json["robot"]!)[2]!.ToJsonString());
+        Assert.True(json["run"]!["active"]!.GetValue<bool>());
+        Assert.Null(json["run"]!["ended"]);
+
+        // No run yet: the run is still present, inactive, with no times.
+        var idle = MapData.BuildCurrent(new MapData.Current(
+            5, 50, 8, 6, (-200, -50), [], null, null, "", null));
+        Assert.False(idle["run"]!["active"]!.GetValue<bool>());
+        Assert.Null(idle["run"]!["started"]);
+        Assert.Null(idle["run"]!["ended"]);
+    }
+
+    [Fact]
+    public void BuildCurrent_keeps_the_cap_with_a_run_present()
+    {
+        // The run fields count against the cap too: a frame just under it
+        // without the run must still fit with it.
+        var path = new StringBuilder("M0,0");
+        for (var i = 0; i < 1200; i++)
+        {
+            path.Append(i % 2 == 0 ? "L50,50" : "L50,-50");
+        }
+
+        var json = MapData.BuildCurrent(new MapData.Current(
+            5, 50, 40, 30, (-1000, -750), [], null, null, path.ToString(),
+            new MapData.Run(true, DateTimeOffset.UnixEpoch, null)));
+        Assert.True(Encoding.UTF8.GetByteCount(json.ToJsonString()) <= MapData.MaxBytes);
+        Assert.True(json["run"]!["active"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public void PathCoverage_counts_cells_and_rooms_from_the_track()
+    {
+        // 4x2 saved map, origin (0, 0): left half room 1, right half room 2.
+        var saved = DreameMap.Decode(Blob(5, 4, 2, [1, 1, 2, 2, 1, 1, 2, 2]))!;
+        var (area, rooms) = DreameMap.PathCoverage("M0,0L50,0L50,50", saved);
+        // Cells (0,0), (1,0), (2,1): 3 cells at 50 mm = 0.0075 m², rooms 1 and 2.
+        Assert.Equal(0.01, area);
+        Assert.Equal([1, 2], rooms);
+        var (areaAll, roomsAll) = DreameMap.PathCoverage("M150,50L50,0", saved);
+        // Cell (3,1) only; the next point (200, 50) is past the map's edge.
+        // 1 cell at 50 mm = 0.0025 m², room 2.
+        Assert.Equal(0.0, areaAll);
+        Assert.Equal([2], roomsAll);
+    }
+
+    /// <summary>
+    /// Builds a saved-map pixel grid from room rectangles (x, y from the
+    /// bottom-left, in cells), with 255 walls around them. Used to render
+    /// the README's example pictures from made-up data.
+    /// </summary>
+    private static byte[] RectMap(int width, int height, params (int Id, int X0, int Y0, int X1, int Y1)[] rooms)
+    {
+        var pixels = new byte[width * height];
+        foreach (var (id, x0, y0, x1, y1) in rooms)
+        {
+            for (var y = y0; y <= y1; y++)
+            {
+                for (var x = x0; x <= x1; x++)
+                {
+                    pixels[y * width + x] = (byte)id;
+                }
+            }
+        }
+
+        // Walls: the border and the lines between rooms.
+        for (var x = 0; x < width; x++)
+        {
+            pixels[x] = 255;
+            pixels[(height - 1) * width + x] = 255;
+        }
+
+        for (var y = 0; y < height; y++)
+        {
+            pixels[y * width] = 255;
+            pixels[y * width + width - 1] = 255;
+        }
+
+        return pixels;
+    }
+
+    /// <summary>A serpentine cleaned path (mm) filling a rectangle, as M then relative L tokens.</summary>
+    private static string SnakePath(int x0, int y0, int x1, int y1, int step = 50)
+    {
+        var builder = new StringBuilder("M" + x0 + "," + y0);
+        var (px, py) = (x0, y0);
+        var right = true;
+        for (var y = y0; y <= y1; y += step)
+        {
+            var target = right ? x1 : x0;
+            if (target != px)
+            {
+                builder.Append('L').Append(target - px).Append(',').Append(0);
+                px = target;
+            }
+
+            right = !right;
+            if (y + step <= y1)
+            {
+                builder.Append('L').Append(0).Append(',').Append(step);
+                py += step;
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    [Fact]
+    public void Render_writes_the_README_example_pictures()
+    {
+        // Writes the example pictures into docs/images/ when
+        // D2M_README_IMAGES is set; otherwise just checks the renderer
+        // produces valid PNGs from made-up maps.
+        // A made-up upstairs flat: nine rooms, a serpentine path, the robot
+        // and the dock. No real layout, no names from any home.
+        var upstairs = RectMap(120, 54,
+            (9, 3, 3, 34, 12), (6, 37, 3, 73, 12), (7, 76, 3, 115, 12),
+            (3, 3, 15, 58, 29), (5, 61, 15, 83, 29), (4, 86, 15, 115, 29),
+            (1, 3, 32, 17, 50), (2, 20, 32, 58, 50), (8, 61, 32, 83, 50));
+        var upstairsInfo = new JsonObject
+        {
+            ["seg_inf"] = new JsonObject
+            {
+                ["1"] = new JsonObject { ["name"] = "Bathroom" },
+                ["2"] = new JsonObject { ["name"] = "Office" },
+                ["3"] = new JsonObject { ["name"] = "Family Room" },
+                ["4"] = new JsonObject { ["name"] = "Closet" },
+                ["5"] = new JsonObject { ["name"] = "Master Bathroom" },
+                ["6"] = new JsonObject { ["name"] = "Master Bedroom" },
+                ["7"] = new JsonObject { ["name"] = "Master Bedroom 2" },
+                ["8"] = new JsonObject { ["name"] = "Stairs" },
+                ["9"] = new JsonObject { ["name"] = "Kids Room" },
+            },
+            ["tr"] = SnakePath(150, 150, 5950, 2650),
+        };
+        var upstairsFrame = DreameMap.Decode(Blob(5, 120, 54, upstairs, upstairsInfo,
+            robotX: 3000, robotY: 1600, chargerX: 150, chargerY: 150))!;
+        var upstairsPng = DreameMap.Render(upstairsFrame, scale: 6, palette: DreameMap.RoomPalette(upstairsFrame));
+
+        // A made-up downstairs flat: three stacked rooms.
+        var downstairs = RectMap(80, 140,
+            (1, 3, 3, 76, 45), (2, 3, 48, 76, 90), (3, 3, 93, 76, 137));
+        var downstairsInfo = new JsonObject
+        {
+            ["seg_inf"] = new JsonObject
+            {
+                ["1"] = new JsonObject { ["name"] = "Living Room" },
+                ["2"] = new JsonObject { ["name"] = "Dining Room" },
+                ["3"] = new JsonObject { ["name"] = "Kitchen" },
+            },
+            ["tr"] = SnakePath(150, 150, 3850, 6850),
+        };
+        var downstairsFrame = DreameMap.Decode(Blob(5, 80, 140, downstairs, downstairsInfo,
+            robotX: 2000, robotY: 3500, chargerX: 150, chargerY: 150))!;
+        var downstairsPng = DreameMap.Render(downstairsFrame, scale: 6, palette: DreameMap.RoomPalette(downstairsFrame));
+
+        var outDir = Environment.GetEnvironmentVariable("D2M_README_IMAGES") ?? "/tmp/opencode/readme-images";
+        Directory.CreateDirectory(outDir);
+        File.WriteAllBytes(Path.Combine(outDir, "map-gen2.png"), upstairsPng);
+        File.WriteAllBytes(Path.Combine(outDir, "map-downstairs.png"), downstairsPng);
+        Assert.True(upstairsPng.Length > 1000);
+        Assert.True(downstairsPng.Length > 1000);
+    }
+
+    [Fact]
+    public void BuildLastClean_carries_the_finished_run()
+    {
+        var json = MapData.BuildLastClean(new MapData.LastClean(
+            5, 50, 8, 6, (-200, -50), "M0,0L50,50", DateTimeOffset.UnixEpoch,
+            DateTimeOffset.UnixEpoch.AddMinutes(37), 37, 12.5, [1, 2]));
+        Assert.Equal("1970-01-01T00:00:00Z", json["started"]!.GetValue<string>());
+        Assert.Equal("1970-01-01T00:37:00Z", json["ended"]!.GetValue<string>());
+        Assert.Equal(37, json["minutes"]!.GetValue<int>());
+        Assert.Equal(12.5, json["area_m2"]!.GetValue<double>());
+        Assert.Equal("[1,2]", json["rooms_cleaned"]!.ToJsonString());
+        Assert.Equal("M 4.0 5.0 5.0 4.0", json["path"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Publisher_publishes_map_data_and_last_clean()
+    {
+        var dataDir = Directory.CreateTempSubdirectory("d2m-map-").FullName;
+        try
+        {
+            var dir = UploadDir(dataDir, "AB123456", "987654321");
+            Directory.CreateDirectory(dir);
+            await WriteMapListAsync(dir, Blob(5, 4, 2, [1, 1, 1, 1, 1, 1, 1, 1], new JsonObject
+            {
+                ["seg_inf"] = new JsonObject { ["1"] = new JsonObject { ["name"] = "Living Room" } },
+            }), "Home", "Living Room");
+
+            var mqtt = new FakeMqtt();
+            var publisher = new MapPublisher(mqtt, NullLogger.Instance, "dreame2mqtt", dataDir, [987654321]);
+            publisher.RoomsChanged += (_, _) => true;
+
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var run = publisher.RunAsync(stop.Token);
+            await Rig.UntilAsync(() => mqtt.Published.Any(p => p.Topic == "dreame2mqtt/987654321/map_data_attributes"), 25000);
+            await stop.CancelAsync();
+            await run;
+
+            var attributes = mqtt.LastJson("dreame2mqtt/987654321/map_data_attributes");
+            Assert.Equal(5, attributes["map_id"]!.GetValue<int>());
+            Assert.Equal(50, attributes["grid"]!.GetValue<int>());
+            Assert.Equal(8, attributes["w"]!.GetValue<int>());
+            Assert.Equal(6, attributes["h"]!.GetValue<int>());
+            Assert.Equal("[-100,-100]", attributes["origin_mm"]!.ToJsonString());
+            var rooms = (JsonArray)attributes["rooms"]!;
+            Assert.Single(rooms);
+            var room = (JsonObject)rooms[0]!;
+            Assert.Equal(1, room["id"]!.GetValue<int>());
+            Assert.Equal("Living Room", room["name"]!.GetValue<string>());
+            Assert.Equal("91,133,181", room["colour"]!.GetValue<string>());
+            Assert.Equal(0.02, room["area_m2"]!.GetValue<double>()); // 8 cells at 50 mm
+            Assert.Contains("M", room["d"]!.GetValue<string>());
+            Assert.StartsWith("5:", mqtt.Last("dreame2mqtt/987654321/map_data"));
+            // No run has ended yet: no last-clean sensor.
+            Assert.DoesNotContain(mqtt.Published, p => p.Topic == "dreame2mqtt/987654321/last_clean");
+        }
+        finally
+        {
+            Directory.Delete(dataDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task Publisher_publishes_last_clean_when_a_run_ends()
+    {
+        var dataDir = Directory.CreateTempSubdirectory("d2m-map-").FullName;
+        try
+        {
+            var dir = UploadDir(dataDir, "AB123456", "987654321");
+            Directory.CreateDirectory(dir);
+            // Saved map: 4x2, all room 1, dock at (100, 50) mm.
+            await WriteMapListAsync(dir, Blob(5, 4, 2, [1, 1, 1, 1, 1, 1, 1, 1], new JsonObject
+            {
+                ["seg_inf"] = new JsonObject { ["1"] = new JsonObject { ["name"] = "Living Room" } },
+            }, chargerX: 100, chargerY: 50), "Home", "Living Room");
+
+            var mqtt = new FakeMqtt();
+            var publisher = new MapPublisher(mqtt, NullLogger.Instance, "dreame2mqtt", dataDir, [987654321]);
+            publisher.RoomsChanged += (_, _) => true;
+
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            var run = publisher.RunAsync(stop.Token);
+            await Rig.UntilAsync(() => mqtt.Published.Any(p => p.Topic == "dreame2mqtt/987654321/map_data_attributes"), 25000);
+
+            // The robot leaves the dock and cleans, then comes back.
+            publisher.Pushed(987654321, Blob(5, 2, 1, [2, 2], type: 'P', originX: 100, originY: 50,
+                robotX: 300, robotY: 50, frameId: 1, chargerX: 100, chargerY: 50,
+                info: new JsonObject { ["tr"] = "M100,50L200,0" }));
+            await Rig.UntilAsync(() => mqtt.Published.Any(p => p.Topic == "dreame2mqtt/987654321/map_data_attributes"
+                && ((JsonObject)JsonNode.Parse(p.Payload)!).ToJsonString().Contains("\"active\":true")), 25000);
+            for (var i = 0; i < 3; i++)
+            {
+                publisher.Pushed(987654321, Blob(5, 2, 1, [2, 2], type: 'P', originX: 100, originY: 50,
+                    robotX: 100, robotY: 50, frameId: 2 + i, chargerX: 100, chargerY: 50,
+                    info: new JsonObject { ["tr"] = "M300,50L-200,0" }));
+                await Task.Delay(5200, stop.Token);
+            }
+
+            await Rig.UntilAsync(() => mqtt.Published.Any(p => p.Topic == "dreame2mqtt/987654321/last_clean"), 25000);
+            await stop.CancelAsync();
+            await run;
+
+            var lastClean = mqtt.LastJson("dreame2mqtt/987654321/last_clean_attributes");
+            Assert.Equal(5, lastClean["map_id"]!.GetValue<int>());
+            Assert.Contains("M", lastClean["path"]!.GetValue<string>());
+            Assert.True(lastClean["minutes"]!.GetValue<int>() >= 0);
+            Assert.True(File.Exists(Path.Combine(dataDir, "map-lastclean-987654321.txt")));
         }
         finally
         {

@@ -15,6 +15,10 @@ Topics, commands and entities are the same for a robot with a local connection a
 | `dreame2mqtt/<id>/attributes` | out | yes | A short summary shown as the vacuum entity's attributes |
 | `dreame2mqtt/<id>/result` | out | no | The outcome of each command |
 | `dreame2mqtt/<id>/map` | out | yes | The map picture, as a PNG, for the `camera` entity. Cloud robots only |
+| `dreame2mqtt/<id>/map_data` | out | yes | The `Map data` sensor's state: `"<map_id>:<counter>"`. Cloud robots only |
+| `dreame2mqtt/<id>/map_data_attributes` | out | yes | The `Map data` sensor's attributes: the whole map as data (see below). Cloud robots only |
+| `dreame2mqtt/<id>/last_clean` | out | yes | The `Last clean` sensor's state: when the last completed run ended, as an ISO timestamp. Cloud robots only |
+| `dreame2mqtt/<id>/last_clean_attributes` | out | yes | The `Last clean` sensor's attributes: the finished run's frame, path, times and area. Cloud robots only |
 | `dreame2mqtt/<id>/command` | in | | `start`, `pause`, `stop`, `return_to_base`, `locate` |
 | `dreame2mqtt/<id>/set_fan_speed` | in | | `quiet`, `standard`, `strong`, `turbo` |
 | `dreame2mqtt/<id>/clean_segments` | in | | A JSON list of room numbers, such as `["1","3"]` |
@@ -189,3 +193,19 @@ configured) cleaning by room through Home Assistant's own room mapping.
 
 `map`: the map picture, drawn from the files a cloud robot uploads. It appears only for robots with
 `connection: cloud`; a Xiaomi-paired robot has no map to draw.
+
+**Map data**
+
+`map_data` (sensor): the map as data, for a card that draws it in SVG instead of showing the picture. Its state is
+`"<map_id>:<counter>"` and its attributes carry the whole stable frame: the saved map's bounds plus a two-cell
+margin (`map_id`, `grid`, `w`, `h`, `origin_mm`), the `rooms` (id, name, `colour` as `"r,g,b"`, `area_m2`, an SVG
+`d` path of the simplified room shape plus furniture holes, and a label point `lx`, `ly`), the `dock` and `robot`
+(x, y, and heading in degrees, 0 facing right, clockwise positive), the run's `path` as an SVG path, and the `run`
+state (`active`, `started`, `ended`). All coordinates are in frame cell units, top-down (y grows downward, like the
+picture), rounded to 0.1. The attributes stay under 14 KB and are published at most every 2 s. Configured room
+names win over the map's.
+
+`last_clean` (sensor, `timestamp`): when the last completed run ended, with the finished run's frame, `path`,
+`started`, `ended`, `minutes`, `area_m2` and `rooms_cleaned` as attributes. Kept across app restarts.
+
+Both appear only for robots with `connection: cloud`.

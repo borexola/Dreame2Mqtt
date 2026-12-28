@@ -128,6 +128,42 @@ public class HassBridgeTests
     }
 
     [Fact]
+    public async Task A_cloud_robot_gets_map_data_and_last_clean_sensors()
+    {
+        await using var rig = await CloudRig.StartAsync();
+        var mqtt = new FakeMqtt();
+        var bridge = new HassBridge(mqtt, NullLogger.Instance, "dreame2mqtt", "homeassistant", "1.2.3");
+        bridge.Add(rig.Robot);
+        await bridge.AnnounceAllAsync(None);
+
+        var components = mqtt.LastJson("homeassistant/device/dreame2mqtt_412345678/config")["components"]!;
+        var data = components["map_data"]!;
+        Assert.Equal("sensor", data["platform"]!.ToString());
+        Assert.Equal("sensor.upstairs_map_data", data["default_entity_id"]!.ToString());
+        Assert.Equal($"{Base}/map_data", data["state_topic"]!.ToString());
+        Assert.Equal($"{Base}/map_data_attributes", data["json_attributes_topic"]!.ToString());
+        Assert.Null(data["value_template"]);
+
+        var lastClean = components["last_clean"]!;
+        Assert.Equal("sensor", lastClean["platform"]!.ToString());
+        Assert.Equal("sensor.upstairs_last_clean", lastClean["default_entity_id"]!.ToString());
+        Assert.Equal($"{Base}/last_clean", lastClean["state_topic"]!.ToString());
+        Assert.Equal($"{Base}/last_clean_attributes", lastClean["json_attributes_topic"]!.ToString());
+        Assert.Equal("timestamp", lastClean["device_class"]!.ToString());
+    }
+
+    [Fact]
+    public async Task A_local_robot_has_no_map_data_or_last_clean()
+    {
+        var (rig, mqtt, _) = await StartAsync();
+        await using var _rig = rig;
+
+        var components = mqtt.LastJson("homeassistant/device/dreame2mqtt_412345678/config")["components"]!;
+        Assert.Null(components["map_data"]);
+        Assert.Null(components["last_clean"]);
+    }
+
+    [Fact]
     public async Task The_vacuum_entity_has_its_topics_features_and_a_predictable_entity_id()
     {
         var (rig, mqtt, _) = await StartAsync();
