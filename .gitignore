@@ -1,0 +1,28 @@
+bin/
+obj/
+.vs/
+.idea/
+*.user
+*.suo
+
+# Local credentials for `docker compose` and `dotnet run`. The robot token is a
+# secret: .env.example is the only one that may ever be committed.
+.env
+.env.*
+!.env.example
+secrets/
+
+# Published output
+publish/
+artifacts/
+dist/
+
+# The cloud certificate and key are Dreame's, shipped with no licence
+# ("keep it private, never publish it in a public repository"). They must
+# never be committed, whatever folder they are staged in.
+*.pem
+*.key
+certificate.pem
+key.pem
+server_chain.pem
+server.key

@@ -1,0 +1,74 @@
+name: Dreame2Mqtt
+version: "0.4.30"
+slug: dreame2mqtt
+description: Control Dreame robot vacuums from Home Assistant on your own network, without the cloud
+url: https://github.com/borexola/Dreame2Mqtt
+image: ghcr.io/borexola/dreame2mqtt-{arch}
+
+arch:
+  - amd64
+  - aarch64
+
+init: false
+startup: services
+
+# The add-on is useless without a broker, so let the supervisor guarantee one.
+services:
+  - mqtt:need
+
+# Docker's default rules under the add-on's own name; see apparmor.txt.
+apparmor: true
+
+webui: http://[HOST]:[PORT:8757]/
+
+# The status page in the Home Assistant sidebar. Ingress proxies it through
+# Home Assistant, so it works remotely and needs no extra login. With host
+# networking the port has to be stated, and it must match http_port.
+ingress: true
+ingress_port: 8757
+panel_icon: mdi:robot-vacuum
+panel_title: Dreame2Mqtt
+
+# A robot only answers a host on its own subnet, and a robot whose address
+# changed is looked for with broadcasts. Neither works from inside the add-on's
+# own network namespace.
+# It also means that the cloud stand-in's port (19973) needs no mapping: the
+# robots reach it on Home Assistant's own address.
+host_network: true
+
+# The certificate and key for robots with "connection: cloud" are read from
+# /share/dreame2mqtt/. The app never writes there.
+map:
+  - share:ro
+
+options:
+  robots: []
+
+schema:
+  offline_only: "bool?"
+  robots:
+    - connection: "list(local|cloud)?"
+      host: "str?"
+      token: "password?"
+      name: "str?"
+      device_id: "int?"
+      rooms: "str?"
+      reset_password: "bool?"
+  mqtt_host: "str?"
+  mqtt_port: "port?"
+  mqtt_username: "str?"
+  mqtt_password: "password?"
+  poll_seconds: "int(2,3600)?"
+  subnets: "str?"
+  debug_level: "list(trace|debug|info|warn|error)?"
+  http_port: "port?"
+  cloud_port: "port?"
+  cloud_certificate: "str?"
+  cloud_key: "str?"
+  cloud_listen: "list(off|listen|read)?"
+  upload_port: "port?"
+  upload_http_port: "port?"
+  upload_host: "str?"
+  upload_scheme: "list(http|https)?"
+  map_scale: "int(2,6)?"
+  map_labels: "bool?"

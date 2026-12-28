@@ -1,0 +1,63 @@
+#include <tunables/global>
+
+# Docker's default profile under the add-on's own name, so the add-on is
+# confined by rules that are written down here instead of by whatever the host
+# happens to ship. The bridge needs the network (UDP to the robot, TCP to the
+# broker, for its status page and for robots that connect to it), its own files,
+# and the certificate in /share/dreame2mqtt/, and nothing else.
+profile dreame2mqtt flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  # Obsolete socket families, the kernel crypto API and host/guest sockets.
+  deny network ax25,
+  deny network ipx,
+  deny network appletalk,
+  deny network netrom,
+  deny network rose,
+  deny network econet,
+  deny network atmsvc,
+  deny network irda,
+  deny network wanpipe,
+  deny network isdn,
+  deny network caif,
+  deny network alg,
+  deny network vsock,
+
+  capability,
+  file,
+  umount,
+
+  # The certificate and key for robots with "connection: cloud". Covered by
+  # "file" above and spelled out so that it stays when that is narrowed. The
+  # folder is only read, whatever the mount says.
+  /share/dreame2mqtt/ r,
+  /share/dreame2mqtt/** r,
+  deny /share/** wlk,
+
+  # The host and the container runtime stop the add-on with signals.
+  signal (receive) peer=unconfined,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (send,receive) peer=dreame2mqtt,
+
+  deny @{PROC}/* w,
+  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  deny mount,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+
+  ptrace (trace,tracedby,read,readby) peer=dreame2mqtt,
+}

@@ -1,0 +1,21 @@
+services:
+  dreame2mqtt:
+    image: ghcr.io/borexola/dreame2mqtt:latest
+    # To build locally instead of pulling:
+    # build: .
+    container_name: dreame2mqtt
+    restart: unless-stopped
+    env_file:
+      - .env
+    # Host networking is required: a robot only answers hosts on its own
+    # subnet, and finding a robot that changed address uses broadcasts.
+    # The host itself must be on the same subnet as the robot.
+    network_mode: host
+    volumes:
+      - dreame2mqtt-data:/data
+      # Only for a robot with DREAME_CONNECTION=cloud: the folder that holds
+      # certificate.pem and key.pem. See docs/SETUP.md.
+      # - ./secrets:/share/dreame2mqtt:ro
+
+volumes:
+  dreame2mqtt-data:
