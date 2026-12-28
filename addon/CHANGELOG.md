@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.1
+
+First release. Local control of Dreame robot vacuums through MQTT for Home Assistant:
+miIO (local) and Dreamehome (cloud stand-in) connections, map drawing from uploaded
+frames, and discovery for both. No cloud calls at run time; cloud robots use a
+Dreame-signed certificate supplied by the owner. (The 0.4.x numbers were local
+development builds; release numbering starts here.)
+
 ## 0.4.30
 
 - Vacuum state from the whole picture, not 2.1 alone: a robot charging or charged on the dock
