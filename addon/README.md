@@ -10,7 +10,7 @@ New, and not yet proven on a real robot: see
 
 A robot is reached in one of two ways, depending on the app it is paired with. This list is for a robot paired with
 **Xiaomi Home**. One paired with **Dreamehome** can be used without a reset through the cloud stand-in, which needs a
-DNS entry and a certificate you have to supply, and is not yet tried on a real robot:
+DNS entry and a certificate you have to supply (tried on the owner's L10s Ultra Gen 2 since 0.3.0):
 <https://github.com/borexola/Dreame2Mqtt/blob/main/docs/SETUP.md#robots-paired-with-dreamehome>
 
 - The robot must be paired with the **Xiaomi Home** app. If it was ever paired with Dreamehome, it does not take local

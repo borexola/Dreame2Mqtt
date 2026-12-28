@@ -46,7 +46,8 @@ An MQTT broker that Home Assistant uses, such as the Mosquitto app, and:
 - A host **on the same subnet as the robot** to run the bridge on. A robot ignores requests from any other subnet,
   even when the router would pass them.
 
-**For a robot paired with Dreamehome** (not yet tried on a real robot by this project)
+**For a robot paired with Dreamehome** (tried on the owner's L10s Ultra Gen 2 since 0.3.0; the downstairs L10s Ultra is
+now paired this way too)
 
 - A **DNS entry** in your router that points the name of Dreame's broker, which looks like
   `10000.mt.<region>.iot.dreame.tech`, at the host the bridge runs on.

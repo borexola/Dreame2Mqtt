@@ -43,13 +43,15 @@ The bridge takes the place of Dreame's cloud on your own network and the robot c
 without a change to the robot. It needs a DNS entry in your router and a certificate that you have to supply;
 [SETUP.md](SETUP.md#robots-paired-with-dreamehome) says what that involves and what it costs.
 
-**This project has not yet tried it on a robot.** What others report:
+**Tried on the owner's robots:** the L10s Ultra Gen 2 (`dreame.vacuum.r2469a`, firmware 4.3.9_1642) has connected to
+the stand-in since 0.3.0 (112 properties, DND, CleanGenius, dock supplies, live maps), and the downstairs L10s Ultra
+(`dreame.vacuum.r2228o`, firmware 4.3.9_3407) was re-paired with Dreamehome on 2026-12-28. What others report:
 
 | Model | Reported by | |
 |---|---|---|
 | L10s Ultra Gen 2 (`dreame.vacuum.r2469a`), firmware 4.3.9_1642 | [Dreame-local](https://github.com/dwyschka/Dreame-local) | Connects, reports its state, takes settings and commands |
 
-For any other model or firmware nothing is known, the DreameBot L10s Ultra (`dreame.vacuum.r2228o`) included. A firmware
+For any other model or firmware nothing is known. A firmware
 may refuse the certificate. `cloud_listen` finds out without sending the robot a command.
 
 ### Models
